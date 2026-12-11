@@ -1,0 +1,21 @@
+# 密钥文件：绝不提交
+.env
+
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+
+# Python 缓存文件
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# SQLite 数据库（含 wal/shm 临时文件）：不提交历史数据
+data/*.db*
+
+# 历史记录原始上传图片：不提交本地图片
+data/gallery/*
