@@ -18,7 +18,10 @@ CREATE TABLE IF NOT EXISTS gu_list (
     created_at TEXT,
     ai_original_text TEXT,
     edit_draft_text TEXT,
-    image_path TEXT
+    image_path TEXT,
+    mask_image_path TEXT,
+    source_sequence INTEGER,
+    source_filename TEXT
 )
 """
 
@@ -51,7 +54,7 @@ def _get_conn():
 
 
 def init_db():
-    """初始化数据库与图片目录，保留已有历史并为旧表补充图片路径字段"""
+    """初始化数据库与图片目录，保留旧历史并以可空字段完成兼容迁移"""
     DB_DIR.mkdir(parents=True, exist_ok=True)
     GALLERY_DIR.mkdir(parents=True, exist_ok=True)
     with _get_conn() as conn:
@@ -59,39 +62,70 @@ def init_db():
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(gu_list)").fetchall()
         }
-        if "image_path" not in columns:
-            conn.execute("ALTER TABLE gu_list ADD COLUMN image_path TEXT")
+        new_columns = (
+            ("image_path", "TEXT"),
+            ("mask_image_path", "TEXT"),
+            ("source_sequence", "INTEGER"),
+            ("source_filename", "TEXT"),
+        )
+        for column_name, column_type in new_columns:
+            if column_name not in columns:
+                conn.execute(
+                    f"ALTER TABLE gu_list ADD COLUMN {column_name} {column_type}"
+                )
         # 词库表与反查索引：幂等创建，不影响已有历史数据
         conn.execute(CREATE_WORD_CORRECT_SQL)
         conn.execute(CREATE_WORD_CORRECT_INDEX_SQL)
 
 
-def save_record(ai_original_text, edit_draft_text, source_png):
-    """保存名单及原始 PNG，任一环节失败均回滚并清理本次图片"""
+def save_record(
+    ai_original_text,
+    edit_draft_text,
+    source_png,
+    mask_png=b"",
+    source_sequence=None,
+    source_filename="",
+):
+    """独立保存一张图片的名单、原图和掩码，失败时回滚并清理本次文件"""
     now = datetime.now()
     created_at = now.isoformat(timespec="seconds")
     image_file = None
+    mask_file = None
     GALLERY_DIR.mkdir(parents=True, exist_ok=True)
     try:
         with _get_conn() as conn:
             cursor = conn.execute(
-                "INSERT INTO gu_list (created_at, ai_original_text, edit_draft_text) "
-                "VALUES (?, ?, ?)",
-                (created_at, ai_original_text, edit_draft_text),
+                "INSERT INTO gu_list "
+                "(created_at, ai_original_text, edit_draft_text, "
+                "source_sequence, source_filename) VALUES (?, ?, ?, ?, ?)",
+                (
+                    created_at,
+                    ai_original_text,
+                    edit_draft_text,
+                    source_sequence,
+                    source_filename,
+                ),
             )
             record_id = cursor.lastrowid
             timestamp = now.strftime("%Y%m%d%H%M%S%f")
             image_file = GALLERY_DIR / f"{record_id}_{timestamp}.png"
             image_file.write_bytes(source_png)
             image_path = image_file.relative_to(PROJECT_ROOT).as_posix()
+            mask_image_path = None
+            if mask_png:
+                mask_file = GALLERY_DIR / f"{record_id}_{timestamp}_mask.png"
+                mask_file.write_bytes(mask_png)
+                mask_image_path = mask_file.relative_to(PROJECT_ROOT).as_posix()
             conn.execute(
-                "UPDATE gu_list SET image_path = ? WHERE id = ?",
-                (image_path, record_id),
+                "UPDATE gu_list SET image_path = ?, mask_image_path = ? WHERE id = ?",
+                (image_path, mask_image_path, record_id),
             )
             return record_id
     except Exception:
         if image_file is not None:
             image_file.unlink(missing_ok=True)
+        if mask_file is not None:
+            mask_file.unlink(missing_ok=True)
         raise
 
 
@@ -100,10 +134,26 @@ def get_records():
     with _get_conn() as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT id, created_at, ai_original_text, edit_draft_text, image_path "
+            "SELECT id, created_at, ai_original_text, edit_draft_text, image_path, "
+            "mask_image_path, source_sequence, source_filename "
             "FROM gu_list ORDER BY id DESC"
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def delete_record(record_id):
+    """按 id 删除单条历史记录：返回是否实际删除
+
+    - 仅删除 gu_list 中该 id 的一行，不改动其他记录与表结构
+    - id 非法或记录不存在时返回 False，由页面容错提示，不抛异常
+    """
+    if isinstance(record_id, bool) or not isinstance(record_id, int):
+        return False
+    if record_id <= 0:
+        return False
+    with _get_conn() as conn:
+        cursor = conn.execute("DELETE FROM gu_list WHERE id = ?", (record_id,))
+        return cursor.rowcount == 1
 
 
 # ---------------------- 校对记忆词库 ----------------------
@@ -262,7 +312,8 @@ def search_records(keyword):
     patterns = [_like_pattern(term) for term in terms]
     clause = " OR ".join(["edit_draft_text LIKE ? ESCAPE '\\'"] * len(patterns))
     sql = (
-        "SELECT id, created_at, ai_original_text, edit_draft_text, image_path "
+        "SELECT id, created_at, ai_original_text, edit_draft_text, image_path, "
+        "mask_image_path, source_sequence, source_filename "
         f"FROM gu_list WHERE {clause} ORDER BY id DESC"
     )
     with _get_conn() as conn:
